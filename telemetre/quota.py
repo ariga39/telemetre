@@ -404,6 +404,7 @@ class SourceConfig:
     command: tuple[str, ...]
     interval_seconds: int = DEFAULT_INTERVAL_SECONDS
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    linux_user: str | None = None
 
 
 @dataclass(frozen=True)
@@ -459,6 +460,12 @@ def load_config(path: str | os.PathLike | None) -> Config:
         if timeout <= 0 or not math.isfinite(timeout):
             raise QuotaError("timeout_seconds must be positive and finite")
         command = raw.get("command")
+        linux_user = raw.get("linux_user")
+        if linux_user is not None:
+            if provider != PROVIDER_AGY or command is not None:
+                raise QuotaError("linux_user requires agy with its default command")
+            if not isinstance(linux_user, str) or not linux_user.strip():
+                raise QuotaError("linux_user must be a non-empty Linux login name")
         if command is None:
             command = _default_command(provider)
         if (
@@ -474,6 +481,7 @@ def load_config(path: str | os.PathLike | None) -> Config:
                 command=tuple(command),
                 interval_seconds=interval,
                 timeout_seconds=timeout,
+                linux_user=linux_user,
             )
         )
     return Config(
@@ -562,10 +570,12 @@ def _terminate_process_group(process: subprocess.Popen) -> None:
         pass
 
 
-def _run_capture(command: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
+def _run_capture(command: Sequence[str], timeout: float, *, env=None, cwd=None) -> subprocess.CompletedProcess:
     try:
         process = subprocess.Popen(
             list(command),
+            env=env,
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -591,7 +601,24 @@ def _run_capture(command: Sequence[str], timeout: float) -> subprocess.Completed
 
 
 def _collect_agy(source: SourceConfig) -> tuple[tuple[WindowObservation, ...], bool]:
-    completed = _run_capture(source.command, source.timeout_seconds)
+    command = source.command
+    env = cwd = None
+    if source.linux_user is not None:
+        if not sys.platform.startswith("linux"):
+            raise CollectionError("spawn_error", "linux_user requires Linux")
+        import pwd
+
+        try:
+            login = pwd.getpwnam(source.linux_user)
+        except (KeyError, ValueError):
+            raise CollectionError("spawn_error", "configured Linux user not found") from None
+        if login.pw_uid == 0:
+            raise CollectionError("spawn_error", "agy quota login must be unprivileged")
+        binary = os.path.join(login.pw_dir, ".local", "bin", "agy")
+        command = ("/usr/bin/sudo", "-n", "-H", "-u", login.pw_name, "--", binary, *command[1:])
+        env = {"PATH": os.defpath, "LANG": "C.UTF-8"}
+        cwd = "/"
+    completed = _run_capture(command, source.timeout_seconds, env=env, cwd=cwd)
     if completed.returncode != 0:
         raise CollectionError(
             "not_authenticated" if _AUTH_PATTERN.search(completed.stderr or "") else "exit_code",
