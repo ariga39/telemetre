@@ -63,6 +63,36 @@ A `command` override is mainly useful for a wrapper, an isolated CLI profile,
 or a synthetic test. Keep credentials in the provider's own login store, not
 in this file.
 
+For two Google subscriptions on one Linux host, give each quota login a dedicated
+Linux user. Install the official CLI at `~/.local/bin/agy` and sign in to the
+intended Google account once as each user. Configure two sources, for example:
+
+```json
+{
+  "machine": "quota-host",
+  "providers": [
+    {"provider": "agy", "account": "pro-a", "linux_user": "agy-a"},
+    {"provider": "agy", "account": "pro-b", "linux_user": "agy-b"}
+  ]
+}
+```
+
+`sample` runs each query via noninteractive sudo with the target user's HOME.
+The sampler's own user still owns the SQLite database. The account alias labels
+the configured login; changing the Google sign-in of a dedicated user changes
+which subscription its future snapshots describe. Work sessions can switch
+accounts independently. The `linux_user` option is exclusive to the default agy
+command. For a sampler running as `telemetre` and homes under `/home`, the
+corresponding sudoers entries (install with `visudo`) are:
+
+```sudoers
+telemetre ALL=(agy-a) NOPASSWD: /home/agy-a/.local/bin/agy -p /usage --output-format json
+telemetre ALL=(agy-b) NOPASSWD: /home/agy-b/.local/bin/agy -p /usage --output-format json
+```
+
+Use the sampler user's cron for this setup. The example hardened systemd user
+service sets `NoNewPrivileges=true`, which prevents sudo from switching users.
+
 `interval_seconds` is per source. Start at `900` (15 minutes). A real check of
 agy 1.5.16 `/usage` took about 6 seconds, added roughly 15 KB of CLI logs, and
 created no new session files or model turns. A 5-minute interval should only be

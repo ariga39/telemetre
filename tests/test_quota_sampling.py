@@ -1,7 +1,14 @@
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from telemetre import quota
 
 try:
     from test_quota_support import (
@@ -29,6 +36,36 @@ class AgySamplingTest(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
         self.db = self.tmp / "quota.sqlite3"
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux logins")
+    def test_dedicated_logins_use_separate_homes_and_account_rows(self):
+        users = {"agy-a": "/srv/logins/a", "agy-b": "/home/agy-b"}
+        fractions = {"agy-a": 0.25, "agy-b": 0.75}
+        config = write_config(self.tmp, [
+            {"provider": "agy", "account": label, "linux_user": user}
+            for label, user in [("first", "agy-a"), ("second", "agy-b")]
+        ], database=self.db)
+
+        def login(user):
+            return SimpleNamespace(pw_uid=1001, pw_name=user, pw_dir=users[user])
+
+        def capture(command, timeout, *, env, cwd):
+            user = command[4]
+            self.assertEqual(command, ("/usr/bin/sudo", "-n", "-H", "-u", user,
+                                       "--", users[user] + "/.local/bin/agy",
+                                       "-p", "/usage", "--output-format", "json"))
+            self.assertEqual(env, {"PATH": os.defpath, "LANG": "C.UTF-8"})
+            self.assertEqual(cwd, "/")
+            bucket = {"id": "weekly", "window": "7d", "remaining_fraction": fractions[user]}
+            groups = [{"name": "Gemini", "buckets": [bucket]}]
+            data = {"status": "success", "command": {"data": {"groups": groups}}}
+            return subprocess.CompletedProcess(command, 0, json.dumps(data), "")
+
+        with patch("pwd.getpwnam", side_effect=login), patch.object(quota, "_run_capture", capture):
+            self.assertEqual(quota.main(["sample", "--config", str(config)]), 0)
+        accounts = json_output(run_cli("report", "--config", config, "--json"))["accounts"]
+        self.assertEqual({row["account"]: row["windows"][0]["remaining"]["display_percent"]
+                          for row in accounts}, {"first": 25, "second": 75})
 
     def test_samples_agy_groups_and_reports_their_windows(self):
         payload = {
